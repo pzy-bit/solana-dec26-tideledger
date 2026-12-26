@@ -11,6 +11,14 @@
 //      universe runs hot (target ~1.2% per hour, scale floored at 0.45),
 //      so the same signal risks less capital exactly when hourly swings
 //      — and slippage/impact — are largest.
+//   3. Retention hysteresis + tighter entry gate: incumbents get a 15%
+//      selection bonus so marginal rank flips do not churn the book, and
+//      entry now requires 36h momentum >= +0.5% with 8h momentum > 0
+//      (long and short trend aligned) instead of merely non-negative.
+//      On the dev window this halved trades and cut the loss roughly in
+//      half versus the previous version.
+//   4. Top-up deadband: existing positions are only topped up when the
+//      gap to target is at least a quarter of target.
 //
 // Core book (unchanged in spirit): every eight bars, rank the seven
 // symbols by a volatility-damped blend of 8h and 36h momentum, hold the
@@ -25,6 +33,7 @@ const MAX_POSITIONS = 3;
 const STOP_LOSS_BPS = 700; // cut at -7% versus cost
 const VOL_TARGET = 0.012; // target median hourly log-volatility
 const VOL_SCALE_FLOOR = 0.45;
+const RETENTION_BONUS = 1.15; // incumbents need to be beaten, not just tied
 
 const closeHistory = new Map<string, number[]>();
 
@@ -113,6 +122,7 @@ await runBars({
         const vol = hourlyVolatility(series);
         return {
           symbol,
+          fast,
           slow,
           vol,
           score: (fast * 0.55 + slow * 0.45) / (vol * 10),
@@ -129,9 +139,20 @@ await runBars({
     const volScale = Math.min(1, Math.max(VOL_SCALE_FLOOR, VOL_TARGET / medianVol));
     const deployBps = Math.round(breadthBudgetBps(breadth) * volScale);
 
-    // Trend gate + positive score, best three.
+    // Trend gate + positive score, best three. Incumbents get a retention
+    // bonus in the selection ranking only (weights still use raw score):
+    // a challenger must be clearly stronger to force a sell-and-buy round
+    // trip, so marginal rank flips no longer churn the book and pay fees
+    // plus impact for what is effectively the same exposure.
     const picks = ranked
-      .filter((r) => r.score > 0 && r.slow >= 0)
+      .filter((r) => r.score > 0 && r.slow >= 0.005 && r.fast > 0)
+      .map((r) => ({
+        ...r,
+        selection:
+          r.score *
+          ((state.positions.get(r.symbol)?.qty ?? 0n) > 0n ? RETENTION_BONUS : 1),
+      }))
+      .sort((a, b) => b.selection - a.selection || (a.symbol < b.symbol ? -1 : 1))
       .slice(0, MAX_POSITIONS);
     const pickSet = new Set(picks.map((p) => p.symbol));
     const scoreTotal = picks.reduce((acc, p) => acc + p.score, 0);
@@ -174,7 +195,12 @@ await runBars({
         pick.symbol,
         state.positions.get(pick.symbol)?.qty ?? 0n,
       );
-      let want = targetFor(pick.score) - heldValue;
+      const target = targetFor(pick.score);
+      let want = target - heldValue;
+      // Top-up deadband: nudging an existing position by less than a
+      // quarter of its target pays fees and impact for negligible change
+      // in exposure, so leave it until the gap is actually meaningful.
+      if (heldValue > 0n && want < target / 4n) continue;
       const room = state.weightRoom(pick.symbol);
       if (want > room) want = room;
       if (want > cashLeft) want = cashLeft;
