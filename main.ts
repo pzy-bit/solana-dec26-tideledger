@@ -1,113 +1,192 @@
-// Tideledger — a slow-rotation hourly book for the solana-bars-1h replay.
-// Every eight bars it re-ranks the seven symbols by a volatility-damped
-// blend of 8h and 36h momentum, keeps the top three with a positive score,
-// and sizes total exposure by market breadth (the share of symbols whose
-// 36h trend is up): broad strength deploys up to 60% of equity, a narrow
-// or falling tape keeps most of the book in cash so fees and drawdown do
-// not compound. Between rebalances any position 7% under cost is cut, and
-// a kept name that has drifted to twice its target is trimmed back.
-// Deterministic throughout: only bar closes and account state decide.
+// Tideledger — hourly Solana rotation with a trend gate and vol targeting.
+//
+// Revision notes (this version):
+//   1. Trend gate: a name only enters the book when its 36h momentum is
+//      not negative. Previously a strong 8h bounce could pull a symbol
+//      whose multi-day trend was still falling into the top three, which
+//      meant buying dead-cat bounces in a down tape. The gate keeps the
+//      book aligned with the slower trend and lets breadth do the rest.
+//   2. Volatility-targeted exposure: the breadth-based deployment budget
+//      is scaled down when the median 36h hourly volatility across the
+//      universe runs hot (target ~1.2% per hour, scale floored at 0.45),
+//      so the same signal risks less capital exactly when hourly swings
+//      — and slippage/impact — are largest.
+//
+// Core book (unchanged in spirit): every eight bars, rank the seven
+// symbols by a volatility-damped blend of 8h and 36h momentum, hold the
+// best three that pass the gate, size total exposure by market breadth
+// (share of symbols trending up over 36h), cut anything 7% under cost
+// between rebalances, and trim names that drift to twice target.
+// Fully deterministic: bar closes and account state are the only inputs.
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const REBALANCE_EVERY = 8;
-const KEEP = 3;
-const history = new Map<string, number[]>();
+const MAX_POSITIONS = 3;
+const STOP_LOSS_BPS = 700; // cut at -7% versus cost
+const VOL_TARGET = 0.012; // target median hourly log-volatility
+const VOL_SCALE_FLOOR = 0.45;
 
-function closes(symbol: string): number[] {
-  let h = history.get(symbol);
-  if (!h) {
-    h = [];
-    history.set(symbol, h);
+const closeHistory = new Map<string, number[]>();
+
+function recordClose(symbol: string, close: number): number[] {
+  let series = closeHistory.get(symbol);
+  if (!series) {
+    series = [];
+    closeHistory.set(symbol, series);
   }
-  return h;
+  series.push(close);
+  return series;
 }
 
-function momentum(h: number[], lookback: number): number {
-  if (h.length <= lookback) return 0;
-  const past = h[h.length - 1 - lookback];
-  return past > 0 ? h[h.length - 1] / past - 1 : 0;
+function seriesOf(symbol: string): number[] {
+  return closeHistory.get(symbol) ?? [];
 }
 
-function volatility(h: number[]): number {
-  const n = Math.min(h.length - 1, 36);
-  if (n < 4) return 0.02;
-  let mean = 0;
-  const rets: number[] = [];
-  for (let i = h.length - n; i < h.length; i += 1) {
-    const r = h[i - 1] > 0 ? Math.log(h[i] / h[i - 1]) : 0;
-    rets.push(r);
-    mean += r;
+/** Simple return over the last `lookback` bars; 0 until enough history. */
+function momentum(series: number[], lookback: number): number {
+  if (series.length <= lookback) return 0;
+  const anchor = series[series.length - 1 - lookback];
+  return anchor > 0 ? series[series.length - 1] / anchor - 1 : 0;
+}
+
+/** Stdev of hourly log returns over the trailing 36 bars. */
+function hourlyVolatility(series: number[]): number {
+  const window = Math.min(series.length - 1, 36);
+  if (window < 4) return 0.02;
+  const returns: number[] = [];
+  for (let i = series.length - window; i < series.length; i += 1) {
+    returns.push(series[i - 1] > 0 ? Math.log(series[i] / series[i - 1]) : 0);
   }
-  mean /= rets.length;
-  let varSum = 0;
-  for (const r of rets) varSum += (r - mean) * (r - mean);
-  return Math.max(Math.sqrt(varSum / rets.length), 0.002);
+  const mean = returns.reduce((acc, r) => acc + r, 0) / returns.length;
+  const variance =
+    returns.reduce((acc, r) => acc + (r - mean) * (r - mean), 0) / returns.length;
+  return Math.max(Math.sqrt(variance), 0.002);
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return VOL_TARGET;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Breadth tiers: deploy more only when most of the universe trends up. */
+function breadthBudgetBps(breadth: number): number {
+  if (breadth >= 0.7) return 6000;
+  if (breadth >= 0.45) return 4200;
+  if (breadth >= 0.3) return 2200;
+  return 800;
 }
 
 await runBars({
   onBatch(state, batch) {
-    for (const bar of batch.bars) closes(bar.symbol).push(Number(BigInt(bar.c)));
+    for (const bar of batch.bars) recordClose(bar.symbol, Number(BigInt(bar.c)));
     if (state.warmingUp) return [];
-    const orders: OrderInput[] = [];
+
     const symbols = state.hello.symbols.map((s) => s.symbol);
-    // Hard stops between rebalances: cut anything 7% under cost.
+    const maxOrders = state.hello.caps.max_orders_per_bar;
+    const orders: OrderInput[] = [];
+
+    // Between rebalances the only job is damage control: exit anything
+    // that has fallen STOP_LOSS_BPS below its cost basis.
     for (const symbol of symbols) {
+      if (orders.length >= maxOrders) break;
       const pos = state.positions.get(symbol);
       if (!pos || pos.qty === 0n || pos.cost === 0n) continue;
       const value = state.value(symbol, pos.qty);
-      if (value * 100n < pos.cost * 93n && orders.length < state.hello.caps.max_orders_per_bar) {
+      if (value * 10000n < pos.cost * BigInt(10000 - STOP_LOSS_BPS)) {
         orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: 800 });
       }
     }
     if (orders.length > 0) return orders;
     if (state.seq % REBALANCE_EVERY !== 0) return [];
-    const scored = symbols
+
+    // Score every tradable symbol. The trend gate (36h momentum >= 0) is
+    // applied at selection time below, not baked into the score, so the
+    // ranking still reflects relative strength among gated names.
+    const ranked = symbols
+      .filter((symbol) => state.close(symbol) !== null)
       .map((symbol) => {
-        const h = closes(symbol);
-        const score = (momentum(h, 8) * 0.55 + momentum(h, 36) * 0.45) / (volatility(h) * 10);
-        return { symbol, score, up: momentum(h, 36) > 0 };
+        const series = seriesOf(symbol);
+        const fast = momentum(series, 8);
+        const slow = momentum(series, 36);
+        const vol = hourlyVolatility(series);
+        return {
+          symbol,
+          slow,
+          vol,
+          score: (fast * 0.55 + slow * 0.45) / (vol * 10),
+        };
       })
-      .filter((s) => state.close(s.symbol) !== null)
       .sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
-    const breadth = scored.length ? scored.filter((s) => s.up).length / scored.length : 0;
-    const deployBps = breadth >= 0.7 ? 6000 : breadth >= 0.45 ? 4200 : breadth >= 0.3 ? 2200 : 800;
-    const keep = scored.filter((s) => s.score > 0).slice(0, KEEP);
-    const keepSet = new Set(keep.map((s) => s.symbol));
-    const totalScore = keep.reduce((sum, s) => sum + s.score, 0);
-    // Sell names that dropped out; trim kept names far above target.
+
+    const breadth =
+      ranked.length === 0 ? 0 : ranked.filter((r) => r.slow > 0).length / ranked.length;
+
+    // Volatility targeting: shrink the breadth budget when the typical
+    // symbol is swinging harder than VOL_TARGET per hour.
+    const medianVol = median(ranked.map((r) => r.vol));
+    const volScale = Math.min(1, Math.max(VOL_SCALE_FLOOR, VOL_TARGET / medianVol));
+    const deployBps = Math.round(breadthBudgetBps(breadth) * volScale);
+
+    // Trend gate + positive score, best three.
+    const picks = ranked
+      .filter((r) => r.score > 0 && r.slow >= 0)
+      .slice(0, MAX_POSITIONS);
+    const pickSet = new Set(picks.map((p) => p.symbol));
+    const scoreTotal = picks.reduce((acc, p) => acc + p.score, 0);
+
+    const targetFor = (score: number): bigint => {
+      const share = scoreTotal > 0 ? score / scoreTotal : 1 / Math.max(picks.length, 1);
+      return (state.equity * BigInt(Math.round(deployBps * share))) / 10000n;
+    };
+
+    // Exits first: names that fell out of the gated top three are sold in
+    // full; survivors that ballooned past twice target are trimmed back.
     for (const symbol of symbols) {
+      if (orders.length >= maxOrders) break;
       const pos = state.positions.get(symbol);
-      if (!pos || pos.qty === 0n || orders.length >= state.hello.caps.max_orders_per_bar) continue;
-      if (!keepSet.has(symbol)) {
+      if (!pos || pos.qty === 0n) continue;
+      if (!pickSet.has(symbol)) {
         orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: 800 });
         continue;
       }
-      const pick = keep.find((s) => s.symbol === symbol)!;
-      const share = totalScore > 0 ? pick.score / totalScore : 1 / keep.length;
-      const target = (state.equity * BigInt(Math.round(deployBps * share))) / 10000n;
+      const pick = picks.find((p) => p.symbol === symbol)!;
+      const target = targetFor(pick.score);
       const heldValue = state.value(symbol, pos.qty);
       if (heldValue > target * 2n && heldValue > 0n) {
         const excessQty = (pos.qty * (heldValue - target)) / heldValue;
-        if (excessQty > 0n) orders.push({ side: 'sell', symbol, qty: excessQty, max_slippage_bps: 800 });
+        if (excessQty > 0n) {
+          orders.push({ side: 'sell', symbol, qty: excessQty, max_slippage_bps: 800 });
+        }
       }
     }
-    if (keep.length === 0) return orders;
+    if (picks.length === 0) return orders;
+
+    // Entries / top-ups, score-weighted, respecting cash, per-symbol
+    // weight room, a meaningful minimum size, and an impact ceiling so
+    // churn never pays more in friction than the signal is worth.
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
     let cashLeft = state.cash;
-    for (const pick of keep) {
-      if (orders.length >= state.hello.caps.max_orders_per_bar) break;
-      const share = totalScore > 0 ? pick.score / totalScore : 1 / keep.length;
-      const target = (state.equity * BigInt(Math.round(deployBps * share))) / 10000n;
-      const heldValue = state.value(pick.symbol, state.positions.get(pick.symbol)?.qty ?? 0n);
-      let want = target - heldValue;
+    for (const pick of picks) {
+      if (orders.length >= maxOrders) break;
+      const heldValue = state.value(
+        pick.symbol,
+        state.positions.get(pick.symbol)?.qty ?? 0n,
+      );
+      let want = targetFor(pick.score) - heldValue;
       const room = state.weightRoom(pick.symbol);
       if (want > room) want = room;
       if (want > cashLeft) want = cashLeft;
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-      // Only top up meaningfully; small churn just pays fees and impact.
       if (want < minNotional * 20n) continue;
       const impact = state.impactBps(pick.symbol, want);
       if (impact !== null && impact > 60n) continue;
-      orders.push({ side: 'buy', symbol: pick.symbol, notional_quote_units: want, max_slippage_bps: 600 });
+      orders.push({
+        side: 'buy',
+        symbol: pick.symbol,
+        notional_quote_units: want,
+        max_slippage_bps: 600,
+      });
       cashLeft -= want;
     }
     return orders;
